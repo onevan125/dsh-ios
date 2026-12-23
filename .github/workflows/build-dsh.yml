@@ -1,0 +1,67 @@
+name: Build DSH unsigned IPA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: everettjf/dsh-ios
+          ref: bac298478545db7bb8762e82ba3db52f50ac6a5d
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare Apple Silicon build tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          for x in /Applications/Xcode_27*.app; do
+            if [[ -d "$x" ]]; then sudo xcode-select -s "$x/Contents/Developer"; break; fi
+          done
+          xcodebuild -version
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install meson ninja lld
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+      - name: Build Alpine image
+        run: |
+          set -eo pipefail
+          make rootfs 2>&1 | tee "$RUNNER_TEMP/rootfs.log"
+          gzip -t build/root.tar.gz
+      - name: Compile and package
+        run: |
+          set -euo pipefail
+          xcodebuild -project DSH.xcodeproj -scheme DSH -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/Derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM="" DSH_DEVELOPMENT_TEAM="" \
+            ARCHS=arm64 build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+          mkdir Payload
+          ditto "$RUNNER_TEMP/Derived/Build/Products/Release-iphoneos/DSH.app" Payload/DSH.app
+          test -s Payload/DSH.app/root.tar.gz
+          plutil -lint Payload/DSH.app/Info.plist
+          exe=$(plutil -extract CFBundleExecutable raw Payload/DSH.app/Info.plist)
+          lipo -verify_arch arm64 "Payload/DSH.app/$exe"
+          zip -qry DSH-unsigned.ipa Payload
+          unzip -tq DSH-unsigned.ipa
+          shasum -a 256 DSH-unsigned.ipa > SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DSH-iPhone
+          path: |
+            DSH-unsigned.ipa
+            SHA256.txt
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: |
+            ${{ runner.temp }}/rootfs.log
+            ${{ runner.temp }}/xcodebuild.log
+          retention-days: 3
